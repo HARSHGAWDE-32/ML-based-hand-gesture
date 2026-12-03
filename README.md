@@ -1,6 +1,6 @@
 # ML-Based Hand Gesture Control
 
-Milestone 1 opens a mirrored webcam preview for one hand. It draws the 21 MediaPipe landmarks and a yellow palm-center marker smoothed with an exponential moving average. The HUD shows the recognized pose, the action it would trigger, and both hold timers. All actions are simulated in the HUD.
+Milestone 2 combines MediaPipe hand tracking with the pretrained Keytic ONNX pose model. The mirrored preview draws the 21 landmarks and a smoothed yellow palm-center marker. The side panel shows the landmark pose, ONNX label, confidence and inference time, the final gesture, the simulated action, and both hold timers.
 
 ## Run on Windows
 
@@ -9,8 +9,17 @@ From this folder in PowerShell, create a virtual environment with a 64-bit Pytho
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed" }
 New-Item -ItemType Directory -Force models | Out-Null
-curl.exe --fail --location "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" --output models/hand_landmarker.task
+if (-not (Test-Path models/hand_landmarker.task)) {
+    curl.exe --fail --location --remove-on-error "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" --output models/hand_landmarker.task
+    if ($LASTEXITCODE -ne 0) { throw "MediaPipe model download failed" }
+}
+$modelBase = "https://huggingface.co/keytic/hand_gestures_onnx/resolve/main"
+foreach ($file in @("model_quantized.onnx", "config.json", "preprocessor_config.json")) {
+    curl.exe --fail --location --remove-on-error "$modelBase/$file" --output "models/$file"
+    if ($LASTEXITCODE -ne 0) { throw "Could not download $file" }
+}
 .\.venv\Scripts\python.exe -m src.preview
 ```
 
@@ -20,23 +29,13 @@ Focus the preview and press **Esc** or **Q** to quit. You can also close the win
 
 | Gesture | What to check |
 | --- | --- |
-| Move an open palm | The yellow marker stays near the middle of the palm, and moving beyond the deadzone resets the playback timer. |
-| Hold an open palm steady | After two seconds the HUD previews Play/Pause once. Try aiming at a small area of the window and pausing to check for accidental triggers. |
-| Pinch thumb and index finger, then release | The HUD previews one left-click on release. Keep pinching for several seconds to check that it does not repeat. Move out of frame to check cancellation. |
-| Extend four fingers with the thumb tucked | The HUD previews Open Help and resets the playback hold. |
-| Hold a closed fist | The emergency stop timer reaches zero after ten seconds and previews the action once. Open your hand or leave the frame mid-hold to verify the reset. |
+| Move an open palm | MediaPipe tracks the marker every frame. A confirmed `palm` previews Move cursor, and moving beyond the deadzone resets the playback timer. |
+| Hold an open palm steady | With the pose confirmed by both models, the HUD previews Play/Pause once after two seconds. |
+| Pinch thumb and index finger, then release | MediaPipe alone previews one left-click on release. Move out of frame mid-pinch to check cancellation. |
+| Extend four fingers with the thumb tucked | The landmark pose previews Open Help unless ONNX predicts `palm` or `fist` with at least 65% confidence. |
+| Hold a closed fist | ONNX `fist` and the landmark pose together start the ten-second Emergency Stop timer. Open your hand or leave the frame to reset it. |
+| Point your thumb down | ONNX `dislike` previews Mute / Unmute once at 55% confidence with landmark confirmation, or 65% on its own. A confident different label or loss of tracking rearms it. |
 
-`src/tracking.py` runs the pretrained [MediaPipe Hand Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/hand_landmarker) and smooths the marker. `src/gestures.py` classifies poses from 3D landmarks and handles one-shot actions and timing. `src/preview.py` owns the webcam and draws the HUD.
+The ONNX worker classifies a padded crop of the detected hand, with at most one inference in flight. It discards results from previous landmark poses and ignores results older than 1 second. Open Palm and Fist require ONNX confirmation at 65% confidence. The latency shown measures ONNX Runtime execution in milliseconds.
 
-## First GitHub push
-
-Create an empty GitHub repository and substitute its HTTPS URL below. Run `git init -b main` first only if this folder is not already a Git repository.
-
-```powershell
-git add README.md .gitignore requirements.txt src
-git commit -m "Build milestone 1 webcam gesture preview"
-git remote add origin https://github.com/YOUR-USERNAME/ML-BASEDHANDGESTURE.git
-git push -u origin main
-```
-
-If an `origin` is already configured, check it with `git remote -v` and skip the add command if it points to the right repository.
+`src/pose_model.py` implements the [publisher's preprocessing](https://huggingface.co/keytic/hand_gestures_onnx/blob/main/onnx_inference.py): RGB, bilinear resize to 224 × 224, scale by 1/255, normalize with mean and standard deviation of 0.5, and pack as float32 NCHW (1 × 3 × 224 × 224). It reads class IDs from `id2label` in `config.json` and applies softmax to the logits. To add another checkpoint, implement the same `predict(crop)` interface with that checkpoint's preprocessing and label mapping.
