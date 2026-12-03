@@ -1,0 +1,3 @@
+mediapipe>=0.10.32,<2
+numpy>=1.26,<3
+# MediaPipe installs OpenCV via opencv-contrib-python, which provides cv2.
