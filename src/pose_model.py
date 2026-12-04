@@ -35,7 +35,8 @@ class KeyticPoseModel:
             self.image_size = (width, height)
             options = ort.SessionOptions()
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            options.intra_op_num_threads = 4
+            options.intra_op_num_threads = 2
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
             self.session = ort.InferenceSession(
                 str(weights), sess_options=options, providers=["CPUExecutionProvider"]
             )
@@ -77,6 +78,7 @@ class PoseWorker:
     """Poll without blocking, keeping at most one crop in flight."""
 
     MAX_AGE_SECONDS = 1.0
+    FRAME_INTERVAL = 4
 
     def __init__(self, model):
         self.model = model
@@ -86,6 +88,8 @@ class PoseWorker:
         self.latest = None
         self.context = None
         self.error = None
+        self.frame_number = 0
+        self.next_submission = 0
 
     def __enter__(self):
         return self
@@ -93,11 +97,16 @@ class PoseWorker:
     def __exit__(self, *_):
         self.executor.shutdown(wait=False, cancel_futures=True)
 
+    def reset_context(self):
+        self.context = None
+        self.pending_context = None
+        self.latest = None
+
     def update(self, frame, landmarks, pose, now, crop_hand):
+        self.frame_number += 1
         if pose != self.context:
+            self.reset_context()
             self.context = pose
-            self.pending_context = None
-            self.latest = None
 
         if self.pending is not None and self.pending.done():
             try:
@@ -108,11 +117,13 @@ class PoseWorker:
                 self.error = str(error)
             self.pending = None
 
-        if self.error is None and self.pending is None and landmarks is not None:
+        if (self.error is None and self.pending is None and landmarks is not None
+                and self.frame_number >= self.next_submission):
             crop = crop_hand(frame, landmarks)
             if crop.size:
                 self.pending = self.executor.submit(self.model.predict, crop)
                 self.pending_context = now
+                self.next_submission = self.frame_number + self.FRAME_INTERVAL
 
         if self.latest is not None and now - self.latest[0] <= self.MAX_AGE_SECONDS:
             return self.latest[1]

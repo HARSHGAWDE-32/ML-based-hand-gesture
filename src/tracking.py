@@ -28,6 +28,9 @@ class HandTracker:
             base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
             running_mode=vision.RunningMode.VIDEO,
             num_hands=1,
+            min_hand_detection_confidence=0.45,
+            min_hand_presence_confidence=0.45,
+            min_tracking_confidence=0.40,
         )
         self.landmarker = vision.HandLandmarker.create_from_options(options)
         self.last_timestamp = -1
@@ -52,9 +55,9 @@ class HandTracker:
 
 
 class PalmSmoother:
-    MIN_CUTOFF_HZ = 1.0
+    MIN_CUTOFF_HZ = 0.8
     VELOCITY_CUTOFF_HZ = 1.5
-    SPEED_GAIN = 9.0
+    SPEED_GAIN = 12.0
 
     def __init__(self):
         self.position = None

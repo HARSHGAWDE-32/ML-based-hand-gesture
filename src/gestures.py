@@ -17,21 +17,25 @@ class Pose(Enum):
     SCROLL = "Two-Finger Scroll"
 
 
-CONFIRMED_LABELS = {Pose.OPEN: "palm", Pose.FIST: "fist"}
+class MouseEvent(Enum):
+    CLICK = "Left Click"
+    DRAG_START = "Drag Start"
+    DROP = "Drop (Drag End)"
+    STOP = "Emergency stop"
+
+
+CONFIRMED_LABELS = {Pose.OPEN: "palm", Pose.FIST: "fist", Pose.HELP: "four"}
 MIN_POSE_CONFIDENCE = 0.65
 SUPPORTED_POSE_CONFIDENCE = 0.55
-PINCH_ON = 0.23
-PINCH_OFF = 1.35 * PINCH_ON
+PINCH_ON = 0.43
+PINCH_OFF = 0.58
+CLICK_RELEASE = 0.48
+PINCH_APPROACH = 0.52
 
 
 def combine_pose(landmark_pose, prediction):
     if landmark_pose in (Pose.NO_HAND, Pose.PINCH, Pose.SCROLL):
         return landmark_pose
-    if landmark_pose is Pose.HELP and (
-        prediction is None or prediction.confidence < MIN_POSE_CONFIDENCE
-        or prediction.label not in CONFIRMED_LABELS.values()
-    ):
-        return Pose.HELP
     if prediction is None:
         return Pose.UNKNOWN
     mute_confidence = (
@@ -70,13 +74,30 @@ def thumb_is_outward(points, palm_length):
             and np.linalg.norm(tip - points[0]) > 0.85 * palm_length)
 
 
-def classify(points, previous):
-    scale = np.linalg.norm(points[0] - points[9])
+def normalized_pinch_distance(points, image_points=None):
+    scale = np.linalg.norm(points[9] - points[0])
     if scale < 1e-6:
-        return Pose.UNKNOWN
+        return None
+    gap = np.linalg.norm(points[4] - points[8]) / scale
+    if image_points is not None:
+        image_scale = np.linalg.norm(image_points[9] - image_points[0])
+        if image_scale > 1e-6:
+            projected = np.linalg.norm(image_points[4] - image_points[8]) / image_scale
+            gap += 0.2 * np.clip(projected - gap, -0.15, 0.15)
+    return gap
+
+
+def classify(points, previous, pinch_distance, dragging):
+    palm_axis = points[9] - points[0]
+    scale = np.linalg.norm(palm_axis)
+    if scale < 1e-6:
+        return Pose.PINCH if previous is Pose.PINCH else Pose.UNKNOWN
 
     def distance(first, second):
         return np.linalg.norm(points[first] - points[second]) / scale
+
+    if previous is Pose.PINCH and pinch_distance <= (PINCH_OFF if dragging else CLICK_RELEASE):
+        return Pose.PINCH
 
     extended = []
     folded = []
@@ -87,8 +108,6 @@ def classify(points, previous):
         extended.append(proximal < -0.8 and distal < -0.7 and reach > 0.12)
         folded.append(proximal > -0.55 and reach < 0.12)
 
-    if previous is Pose.PINCH and distance(4, 8) < PINCH_OFF:
-        return Pose.PINCH
     if all(folded):
         wrist_y, thumb_mcp_y, thumb_ip_y, thumb_tip_y = points[[0, 2, 3, 4], 1]
         if (thumb_tip_y - max(wrist_y, thumb_mcp_y) > 0.24 * scale
@@ -96,14 +115,17 @@ def classify(points, previous):
             return Pose.MUTE
         if distance(4, 9) < 0.80:
             return Pose.FIST
+    # "Above" follows the wrist-to-middle-knuckle axis as the hand tilts.
+    tip_offsets = (points[[8, 12, 16, 20]] - points[[6, 10, 14, 18]]) @ palm_axis / scale**2
+    scroll_shape = min(tip_offsets[:2]) > 0.06 and max(tip_offsets[2:]) < 0
+    if previous is Pose.SCROLL and scroll_shape:
+        return Pose.SCROLL
+    if pinch_distance < PINCH_ON:
+        return Pose.PINCH
+    if scroll_shape:
+        return Pose.SCROLL
     if all(extended):
         return Pose.OPEN if thumb_is_outward(points, scale) else Pose.HELP
-    if distance(4, 8) < PINCH_ON:
-        return Pose.PINCH
-    if (extended[:2] == [True, True] and all(folded[2:])
-            and distance(8, 12) <= distance(5, 9) + 0.22
-            and not thumb_is_outward(points, scale)):
-        return Pose.SCROLL
     return Pose.UNKNOWN
 
 
@@ -111,20 +133,100 @@ class LandmarkPoseTracker:
     def __init__(self):
         self.pose = Pose.NO_HAND
         self.pinch_releasing = False
+        self.scroll_frames = 0
+        self.approaching_pinch = False
 
-    def update(self, points):
+    def update(self, points, image_points=None, *, dragging=False):
         if points is None:
             self.pose = Pose.NO_HAND
             self.pinch_releasing = False
+            self.scroll_frames = 0
+            self.approaching_pinch = False
             return self.pose
 
-        candidate = classify(points, self.pose)
-        if self.pose is Pose.PINCH and candidate is not Pose.PINCH and not self.pinch_releasing:
+        gap = normalized_pinch_distance(points, image_points)
+        self.approaching_pinch = gap is not None and gap < PINCH_APPROACH
+        candidate = classify(points, self.pose, gap, dragging)
+        self.scroll_frames = self.scroll_frames + 1 if candidate is Pose.SCROLL else 0
+        if (dragging and self.pose is Pose.PINCH and candidate is not Pose.PINCH
+                and not self.pinch_releasing):
+            self.scroll_frames = 0
             self.pinch_releasing = True
             return self.pose
         self.pinch_releasing = False
+        if candidate is Pose.SCROLL and self.scroll_frames < 3:
+            candidate = Pose.UNKNOWN
         self.pose = candidate
         return self.pose
+
+
+class ClickLookback:
+    MAX_AGE = 0.120
+    APPROACH_GAIN = 0.30
+    PINCH_GAIN = 0.15
+    RECOVERY_SECONDS = 0.070
+
+    def __init__(self):
+        self.positions = deque(maxlen=4)
+        self.previous_target = None
+        self.damped = None
+
+    def clear(self):
+        self.positions.clear()
+        self.previous_target = self.damped = None
+
+    def target(self, mapped, cursor, approaching):
+        previous = self.previous_target
+        self.previous_target = mapped
+        if not approaching or previous is None or cursor is None:
+            self.damped = None
+            return mapped
+        base = cursor if self.damped is None else self.damped
+        self.damped = tuple(
+            old + self.APPROACH_GAIN * (new - prior)
+            for old, new, prior in zip(base, mapped, previous)
+        )
+        return tuple(round(value) for value in self.damped)
+
+    def anchor(self, now, fallback):
+        if len(self.positions) >= 2:
+            time, position = self.positions[-2]
+            if now <= time + self.MAX_AGE:
+                return position
+        return fallback
+
+    @classmethod
+    def pinch_target(cls, anchor, start_hand, hand):
+        return tuple(round(point + cls.PINCH_GAIN * (current - start))
+                     for point, start, current in zip(anchor, start_hand, hand))
+
+    @classmethod
+    def recovery_target(cls, click, release_hand, hand, elapsed):
+        progress = max(0.0, min(1.0, elapsed / cls.RECOVERY_SECONDS))
+        blend = progress * progress * (3.0 - 2.0 * progress)
+        gain = 0.25 + 0.75 * blend
+        # Fade the click-to-hand offset while restoring full motion sensitivity.
+        return tuple(round(origin + gain * (current - start) + blend * (start - origin))
+                     for origin, start, current in zip(click, release_hand, hand))
+
+
+class TrackingGrace:
+    SECONDS = 0.200
+
+    def __init__(self):
+        self.tracked = False
+        self.missing_since = None
+
+    def update(self, detected, now):
+        """Return whether to buffer this frame and whether the gap just expired."""
+        if self.tracked and not detected and self.missing_since is None:
+            self.missing_since = now
+        expired = (self.missing_since is not None
+                   and now > self.missing_since + self.SECONDS)
+        if detected or expired:
+            self.missing_since = None
+            self.tracked = detected
+        return self.missing_since is not None, expired
 
 
 @dataclass(frozen=True)
@@ -136,6 +238,9 @@ class PreviewState:
     scroll_delta: float = 0.0
     scroll_speed: float = 0.0
     help_visible: bool = False
+    mouse_event: MouseEvent | None = None
+    scroll_horizontal: bool = False
+    pinch_started: bool = False
 
 
 class GesturePreview:
@@ -144,11 +249,8 @@ class GesturePreview:
     STILL_RADIUS = 0.027  # Fraction of frame width.
     FEEDBACK_SECONDS = 0.8
     DRAG_HOLD_SECONDS = 0.35
-    DRAG_DISTANCE = 0.035
-    SCROLL_DEADZONE = 0.020
-    SCROLL_STEP = 0.003
-    SCROLL_QUIET_DISTANCE = 0.001
-    SCROLL_EMA_ALPHA = 0.30
+    SCROLL_DEADZONE = 0.004
+    SCROLL_EMA_ALPHA = 0.45
     HELP_HOLD_SECONDS = 0.65
     HELP_COOLDOWN = 1.2
     SWIPE_WINDOW = 0.50
@@ -172,12 +274,10 @@ class GesturePreview:
         self.help_hold = None
         self.help_ready_at = 0.0
         self.dragging = False
-        self.pinch_release = None
         self.scroll_anchor = None
         self.scroll_time = None
         self.scroll_direction = ""
-        self.scroll_velocity = 0.0
-        self.scroll_previous_center = None
+        self.scroll_smoothed = None
         self.swipe_samples = deque()
         self.swipe_tracking_gap = False
         self.swipe_ready_at = 0.0
@@ -218,12 +318,16 @@ class GesturePreview:
         return ""
 
     def update(self, pose: Pose, center: tuple[float, float] | None, now: float,
-               *, mute_released=False, landmark_pose=None, pinch_releasing=False):
+               *, mute_released=False, landmark_pose=None, pinch_releasing=False,
+               scroll_center=None):
         play_remaining = self.PLAY_SECONDS
         stop_remaining = self.STOP_SECONDS
         action = "None"
         mode = "Idle"
         scroll_delta = scroll_speed = 0.0
+        mouse_event = None
+        scroll_horizontal = False
+        pinch_started = pose is Pose.PINCH and self.pose is not Pose.PINCH
         raw_pose = pose if landmark_pose is None else landmark_pose
         event = self.update_help(pose, raw_pose, center, now)
         if mute_released or pose is Pose.NO_HAND:
@@ -237,19 +341,20 @@ class GesturePreview:
                 if self.dragging and pose is Pose.NO_HAND:
                     event = "Drag Cancelled (Tracking Lost)"
                 elif pose is not Pose.NO_HAND:
-                    released_at, release_center = self.pinch_release or (now, center)
-                    moved = dist(release_center, self.palm_anchor) >= self.DRAG_DISTANCE
-                    held = released_at >= self.pose_started + self.DRAG_HOLD_SECONDS
-                    event = "Drop (Drag End)" if self.dragging or moved or held else "Left Click"
+                    held = now >= self.pose_started + self.DRAG_HOLD_SECONDS
+                    if self.dragging:
+                        mouse_event = MouseEvent.DROP
+                    elif not held:
+                        mouse_event = MouseEvent.CLICK
+                    if mouse_event is not None:
+                        event = mouse_event.value
                 self.dragging = False
-                self.pinch_release = None
             if pose in (Pose.PINCH, Pose.SCROLL):
                 self.feedback_until = now
-            self.scroll_anchor = center if pose is Pose.SCROLL else None
+            self.scroll_anchor = None
             self.scroll_time = now if pose is Pose.SCROLL else None
             self.scroll_direction = ""
-            self.scroll_velocity = 0.0
-            self.scroll_previous_center = None
+            self.scroll_smoothed = None
             self.pose_started = now
             self.palm_anchor = center
             self.hold_triggered = False
@@ -269,46 +374,40 @@ class GesturePreview:
         elif pose is Pose.FIST:
             stop_remaining = max(0.0, self.STOP_SECONDS - (now - self.pose_started))
             if stop_remaining == 0 and not self.hold_triggered:
-                event = "Emergency stop"
+                mouse_event = MouseEvent.STOP
+                event = mouse_event.value
                 self.hold_triggered = True
         elif pose is Pose.PINCH:
-            self.pinch_release = (now, center) if pinch_releasing else None
-            if not pinch_releasing and not self.dragging and (
-                now - self.pose_started >= self.DRAG_HOLD_SECONDS
-                or dist(center, self.palm_anchor) >= self.DRAG_DISTANCE
-            ):
+            if (not pinch_releasing and not self.dragging
+                    and now >= self.pose_started + self.DRAG_HOLD_SECONDS):
                 self.dragging = True
-                event = "Drag Start"
-            action = "Dragging" if self.dragging else "Left Click on release"
-            mode = "Dragging" if self.dragging else "Pinching"
+                mouse_event = MouseEvent.DRAG_START
+                event = mouse_event.value
+            action = mode = "Dragging" if self.dragging else "Pinch Hold (Click/Drag)"
         elif pose is Pose.SCROLL:
-            paused = (self.scroll_previous_center is not None
-                      and dist(self.scroll_previous_center, center) < self.SCROLL_QUIET_DISTANCE)
-            self.scroll_previous_center = center
-            if paused:
-                self.scroll_velocity = 0.0
-                if self.scroll_direction:
-                    self.scroll_anchor, self.scroll_time = center, now
-            dx = center[0] - self.scroll_anchor[0]
-            dy = center[1] - self.scroll_anchor[1]
+            point = np.asarray(center if scroll_center is None else scroll_center)
+            if self.scroll_smoothed is None:
+                self.scroll_smoothed = point.copy()
+                self.scroll_anchor = point.copy()
+            else:
+                self.scroll_smoothed += self.SCROLL_EMA_ALPHA * (point - self.scroll_smoothed)
+            dx, dy = self.scroll_smoothed - self.scroll_anchor
             vertical = abs(dy) >= abs(dx)
             amount = dy if vertical else dx
-            threshold = self.SCROLL_STEP if self.scroll_direction else self.SCROLL_DEADZONE
-            if not paused and abs(amount) >= threshold:
+            if abs(amount) > self.SCROLL_DEADZONE:
                 if vertical:
                     direction = "Down" if dy > 0 else "Up"
                 else:
                     direction = "Right" if dx > 0 else "Left"
-                if direction != self.scroll_direction:
-                    self.scroll_velocity = 0.0
-                dt = max(now - self.scroll_time, 0.001)
-                velocity = amount / dt
-                self.scroll_velocity += self.SCROLL_EMA_ALPHA * (velocity - self.scroll_velocity)
+                scroll_delta = amount - np.copysign(self.SCROLL_DEADZONE, amount)
+                axis = 1 if vertical else 0
+                self.scroll_anchor[axis] += scroll_delta
+                self.scroll_anchor[1 - axis] = self.scroll_smoothed[1 - axis]
+                scroll_speed = abs(scroll_delta) / max(now - self.scroll_time, 0.001)
                 self.scroll_direction = direction
-                scroll_delta = self.scroll_velocity * dt
-                scroll_speed = abs(self.scroll_velocity)
-                self.scroll_anchor, self.scroll_time = center, now
+                scroll_horizontal = not vertical
                 action = f"Scroll {self.scroll_direction}"
+            self.scroll_time = now
             mode = f"Scrolling: {self.scroll_direction}" if scroll_delta else "Scroll ready"
 
         if center is None:
@@ -338,4 +437,5 @@ class GesturePreview:
             if mode == "Idle":
                 mode = action
         return PreviewState(action, play_remaining, stop_remaining, mode,
-                            scroll_delta, scroll_speed, self.help_visible)
+                            scroll_delta, scroll_speed, self.help_visible,
+                            mouse_event, scroll_horizontal, pinch_started)

@@ -1,6 +1,6 @@
 # ML-Based Hand Gesture Control
 
-Milestone 3 previews the complete gesture set using MediaPipe hand tracking and the pretrained Keytic ONNX pose model. The mirrored preview draws the hand landmarks and a smoothed yellow palm-center marker. The side panel shows recognition results, the simulated action, the active mode, and both hold timers. All actions are simulated in the preview.
+Milestone 3 adds Windows mouse control using MediaPipe hand tracking and the pretrained Keytic ONNX pose model. The mirrored preview shows the hand landmarks, an adaptively smoothed yellow palm-center marker, and the active mapping box. The box uses 15% padding on each camera edge and maps to the Windows virtual desktop, including secondary monitors. The 360 px HUD shows live FPS, recognition results, gesture feedback, hold timers, and whether mouse control is armed.
 
 ## Run on Windows
 
@@ -23,23 +23,33 @@ foreach ($file in @("model_quantized.onnx", "config.json", "preprocessor_config.
 .\.venv\Scripts\python.exe -m src.preview
 ```
 
-Focus the preview and press **H** to toggle the gesture cheat sheet or **Esc** / **Q** to quit. You can also close the window. If the default camera cannot open, close other apps using the camera, check Windows camera permissions, or retry with `--camera 1`.
+The preview starts in **DISARMED (SAFE)** mode. Focus the preview and press **Space** to toggle **ARMED (LIVE)**. To start armed, run `.\.venv\Scripts\python.exe -m src.preview --live`.
+
+Press **Ctrl+Alt+S** to disarm and release a held mouse button even when another window has focus. Holding a confirmed closed fist for 10 seconds also disarms. Press **Esc** or **Q** in the preview to disarm and exit, or close the window. A tracking gap pauses gesture input for up to 200 ms. If the hand stays missing longer, the app releases a held button and keeps the current arm setting.
+
+Press **H** in the preview to toggle the gesture cheat sheet. If the default camera cannot open, close other apps using the camera, check Windows camera permissions, or retry with `--camera 1`.
 
 ## Milestone 3 gesture test
 
 | Gesture | What to check |
 | --- | --- |
-| Move an open palm | MediaPipe tracks the marker every frame. A confirmed `palm` previews Move cursor, and moving beyond the deadzone resets the playback timer. |
+| Move an open palm | While armed, the Windows cursor follows the smoothed marker. Move to each corner of the mapping box to reach the corresponding virtual desktop corner. |
 | Hold an open palm steady | With the pose confirmed by both models, the HUD previews Play/Pause once after two seconds. |
-| Pinch thumb and index finger, then release quickly | Keep the palm still and release before 0.35 s. Verify one Left Click after two consecutive open frames. |
-| Hold or move while pinching, then release | Hold for at least 0.35 s or move the palm beyond 3.5% of the camera frame width. Verify Drag Start, Dragging, then Drop (Drag End) on release. Leave the frame mid-drag to test cancellation. |
-| Extend index and middle fingers together | Keep the ring and pinky curled and the thumb relaxed or tucked. Move up or down to preview vertical scroll, and left or right to preview horizontal scroll. Check that delta and speed react to your movement, stationary hands stop producing scroll deltas, and leaving the pose resets the deadzone. |
+| Pinch thumb and index finger, then release quickly | Release before 0.35 s. Steer around the stabilized target at 15% sensitivity while pinching. The click fires at the adjusted position, and normal sensitivity returns over 70 ms. Look for the ring and `Left Click!` in the HUD. |
+| Hold a pinch and move | Hold for at least 0.35 s to press the left button. The cursor starts dragging from its locked position and blends toward the hand over 100 ms. Release the pinch to drop. Repeat the drag and test releasing the button by leaving the camera frame, pressing Space, or pressing Ctrl+Alt+S with a different window focused. |
+| Extend index and middle fingers together | Keep the ring and pinky curled and the thumb relaxed or tucked. While armed, move up or down for vertical scrolling and left or right for horizontal scrolling in an app that supports it. Hold still to stop scrolling. |
 | Swipe left or right | Move laterally by at least 10.5% of the camera frame width within 0.5 s, with at least twice as much horizontal as vertical motion. The HUD shows the swipe for 0.6 s, and a 0.9 s cooldown filters the return swing. Brief tracking gaps of up to 0.15 s preserve the motion history. Pinching, dragging, scrolling, and holding a fist block swipe detection. |
-| Extend four fingers with the thumb tucked | Hold the pose steady for 0.65 s to toggle Help. Release the pose before repeating. Toggles have a 1.2 s gesture cooldown. `palm` or `fist` at 65% confidence can veto the pose. |
+| Extend four fingers with the thumb tucked | Hold the pose steady for 0.65 s while ONNX confirms `four`. Release the pose before repeating. Toggles have a 1.2 s gesture cooldown. |
 | Press H | Verify the cheat sheet opens beside the HUD, leaves the camera view clear, and updates Help Overlay ON/OFF. |
-| Hold a closed fist | ONNX `fist` and the landmark pose together start the ten-second Emergency Stop timer. Open your hand or leave the frame to reset it. |
+| Hold a closed fist | ONNX `fist` and the landmark pose together start the ten-second Emergency Stop timer. The HUD switches to DISARMED (SAFE) when the timer completes. Open your hand or leave the frame before completion to reset it. |
 | Point your thumb down | ONNX `dislike` previews Mute / Unmute once at 55% confidence with landmark confirmation, or 65% on its own. A confident different label or loss of tracking rearms it. |
 
-The ONNX worker classifies a padded crop of the detected hand, with at most one inference in flight. It discards results from previous landmark poses and ignores results older than 1 second. Open Palm and Fist require ONNX confirmation at 65% confidence. The latency shown measures ONNX Runtime execution in milliseconds.
+Play/Pause, Mute, and Swipes remain display-only for Milestone 4. The background ONNX worker classifies a fresh hand crop at most once every four processed frames, with at most one inference in flight. It reuses the latest matching prediction for up to one second. Play/Pause, Help, and the fist emergency stop require ONNX confirmation at 65% confidence. Cursor movement, pinch, and scroll use landmarks. A held pinch starts dragging from the current cursor position. The ONNX latency shown measures runtime execution in milliseconds.
+
+Run the automated mouse-control checks with a mock mouse. They require no webcam and generate no desktop input.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
 
 `src/pose_model.py` implements the [publisher's preprocessing](https://huggingface.co/keytic/hand_gestures_onnx/blob/main/onnx_inference.py): RGB, bilinear resize to 224 × 224, scale by 1/255, normalize with mean and standard deviation of 0.5, and pack as float32 NCHW (1 × 3 × 224 × 224). It reads class IDs from `id2label` in `config.json` and applies softmax to the logits. To add another checkpoint, implement the same `predict(crop)` interface with that checkpoint's preprocessing and label mapping.
