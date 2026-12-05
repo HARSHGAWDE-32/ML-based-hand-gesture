@@ -15,8 +15,13 @@ if (-not (Test-Path models/hand_landmarker.task)) {
     curl.exe --fail --location --remove-on-error "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" --output models/hand_landmarker.task
     if ($LASTEXITCODE -ne 0) { throw "MediaPipe model download failed" }
 }
-.\.venv\Scripts\python.exe -m src.preview
+.\run_demo.bat
 ```
+
+After setup, double-click **run_demo.bat** in File Explorer. The launcher uses
+the project's virtual environment and starts in the project folder so it can
+find the default model. Press **Space** to arm controls and **H** to open Help.
+
 
 The preview starts in **DISARMED (SAFE)** mode. Focus the preview and press **Space** to toggle **ARMED (LIVE)**. To start armed, run `.\.venv\Scripts\python.exe -m src.preview --live`.
 
@@ -76,4 +81,25 @@ locally and can use a standard-library TF-IDF fallback if scikit-learn is absent
 To see a tracking-loss citation, arm with Space, start a drag, move your hand out of
 the frame, and ask demo question **1**.
 
-Run the suite with `python -m pytest` after installing pytest.
+## Milestone 6 - Laptop evaluation
+
+| Metric | Measured result |
+| --- | --- |
+| Cursor jitter over 200 stationary frames | 5.272 px raw RMS to 1.930 px filtered RMS (63.39% reduction) |
+| Control response over 1,000 frames | p50 0.209850 ms, p95 0.510890 ms, max 1.922900 ms |
+| Live RAG response over 50 queries | p50 3.352150 ms, p95 4.263035 ms, max 4.659800 ms |
+| Accidental triggers | 0 across 500 replay frames (0.00%) |
+| Drag and drop | 50/50 passed (100.00%), including 10/10 clean releases after tracking loss |
+
+Regenerate [EVALUATION_REPORT.md](EVALUATION_REPORT.md) from the project root.
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.evaluate_metrics
+```
+
+The benchmark replays deterministic synthetic landmarks through the live
+gesture and control classes with in-memory input devices. Control timing covers
+landmark classification through dispatch. RAG timing covers submitting a query
+to the background worker through receiving its response, with the index warmed
+up. Camera capture, model inference, rendering and Windows input injection are
+outside the control timing interval.
