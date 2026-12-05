@@ -4,3 +4,4 @@ onnxruntime>=1.20,<2
 Pillow>=10.4
 pynput>=1.7.7,<2
 # MediaPipe installs OpenCV via opencv-contrib-python, which provides cv2.
+scikit-learn>=1.6,<2

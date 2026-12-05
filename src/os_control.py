@@ -64,13 +64,14 @@ class MouseControl:
     PINCH_POSES = (Pose.PINCH, Pose.RIGHT_PINCH)
 
     def __init__(self, mouse, left_button, mapping, *, live=False, keyboard=None, keys=None,
-                 right_button=None):
+                 right_button=None, event_log=None):
         self._mouse = mouse
         self._left_button = left_button
         self._right_button = right_button
         self.mapping = mapping
         self._lock = Lock()
         self._armed = live
+        self._event_log = event_log
         self._keyboard = keyboard
         self._media_keys = {} if keys is None else {
             event: getattr(keys, name, None)
@@ -90,6 +91,10 @@ class MouseControl:
         self._scroll_accum_x = self._scroll_accum_y = 0.0
         self._last_position = None
         self._next_scroll = 0.0
+
+    def _record(self, name, detail):
+        if self._event_log is not None:
+            self._event_log.record(name, detail)
 
     @property
     def armed(self):
@@ -116,13 +121,18 @@ class MouseControl:
         self._next_scroll = 0.0
 
     def _disarm(self):
+        was_armed = self._armed
         self._armed = False
         self._generation += 1
         self._cancel_mouse_input()
+        if was_armed:
+            self._record("mode_disarmed", "Mouse and media controls were disarmed.")
 
-    def stop(self):
+    def stop(self, *, global_hotkey=False):
         with self._lock:
             self._disarm()
+            if global_hotkey:
+                self._record("emergency_stop_hotkey", "Ctrl+Alt+S stopped gesture controls.")
 
     def toggle(self):
         with self._lock:
@@ -131,11 +141,18 @@ class MouseControl:
             else:
                 self._generation += 1
                 self._armed = True
+                self._record("mode_armed", "Space armed mouse and media controls.")
 
     def tracking_lost(self):
         with self._lock:
             self._generation += 1
-            self._cancel_mouse_input()
+            self._release_on_tracking_loss()
+
+    def _release_on_tracking_loss(self):
+        was_dragging = self._left_held
+        self._cancel_mouse_input()
+        if was_dragging:
+            self._record("tracking_lost_release", "Tracking was lost during a drag, so the app released the left mouse button.")
 
     def _trigger_media(self, event):
         if (not self._armed or self._left_held or self._keyboard is None
@@ -146,6 +163,12 @@ class MouseControl:
             return False
         self._keyboard.press(key)
         self._keyboard.release(key)
+        if self._event_log is not None:
+            name = {
+                MediaEvent.PLAY_PAUSE: "play_pause_toggled",
+                MediaEvent.MUTE: "mute_toggled",
+            }.get(event, "volume_adjusted")
+            self._record(name, f"The app sent the Windows {event.value} key.")
         return True
 
     def trigger_play_pause(self):
@@ -164,9 +187,10 @@ class MouseControl:
             event = state.mouse_event
             if event is MouseEvent.STOP:
                 self._disarm()
+                self._record("emergency_stop_fist", "A 2.5-second fist hold stopped gesture controls.")
                 return
             if center is None or pose is Pose.NO_HAND:
-                self._cancel_mouse_input()
+                self._release_on_tracking_loss()
                 return
             self._fist_held = pose is Pose.FIST
             if state.media_event is not None and event is None:
@@ -176,6 +200,7 @@ class MouseControl:
                 self._release_left()
                 self._pinch = None
                 self._recovery = (now, self._last_position, self.mapping.position(center))
+                self._record("drag_dropped", "The app released the left mouse button after the hand left the pinch pose.")
                 return
 
             if pose is Pose.SCROLL:
@@ -210,6 +235,7 @@ class MouseControl:
             self._drag_updated = now
             self._mouse.press(self._left_button)
             self._left_held = True
+            self._record("drag_started", "A 0.35-second thumb-index hold started a left-button drag.")
         elif self._left_held:
             self._move_drag(mapped, now)
         else:

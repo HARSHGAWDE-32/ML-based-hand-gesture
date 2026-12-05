@@ -50,3 +50,30 @@ Run the full automated suite with mock mouse and keyboard controllers. The tests
 ```
 
 `src/pose_model.py` implements the [publisher's preprocessing](https://huggingface.co/keytic/hand_gestures_onnx/blob/main/onnx_inference.py): RGB, bilinear resize to 224 × 224, scale by 1/255, normalize with mean and standard deviation of 0.5, and pack as float32 NCHW (1 × 3 × 224 × 224). It reads class IDs from `id2label` in `config.json` and applies softmax to the logits. To add another checkpoint, implement the same `predict(crop)` interface with that checkpoint's preprocessing and label mapping.
+
+## Milestone 5 — Live RAG Help and gesture demos
+
+Install the dependencies and start the Windows preview.
+
+```powershell
+pip install -r requirements.txt
+python -m src.preview
+```
+
+1. Press **H** or hold four fingers with the thumb tucked for **0.45 seconds** to open Help.
+   The cheat sheet appears on the left and the Live RAG Assistant appears on the right.
+2. Press **1** for “Why did my drag drop?”, **2** for “How do I adjust volume and mute?”,
+   or **3** for “How does emergency stop work?”. For a custom question, press **Enter**
+   to start typing, use **Backspace** to edit, and press **Enter** again to submit.
+   Press Enter with an empty input to leave the editor and restore the Help and arm shortcuts.
+3. Read the answer and its citations. A matched gesture plays a **3.5-second** demo.
+   Press **Tab** to replay it. **Esc** stops and exits. **Ctrl+Alt+S** disarms globally
+   and keeps the preview open, including while you type.
+
+The background worker searches the two Markdown files in `knowledge/` using TF-IDF
+and cites relevant entries from the last 50 events in the current session. Search runs
+locally and can use a standard-library TF-IDF fallback if scikit-learn is absent.
+To see a tracking-loss citation, arm with Space, start a drag, move your hand out of
+the frame, and ask demo question **1**.
+
+Run the suite with `python -m pytest` after installing pytest.
