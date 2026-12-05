@@ -3,7 +3,7 @@ from unittest.mock import Mock, PropertyMock, call
 
 import numpy as np
 
-from src.gestures import GesturePreview, LandmarkPoseTracker, Pose, PreviewState, TrackingGrace
+from src.gestures import GesturePreview, LandmarkPoseTracker, MouseEvent, Pose, PreviewState
 from src.os_control import DesktopMapping, MouseControl
 
 
@@ -15,10 +15,10 @@ class MouseControlTests(unittest.TestCase):
         self.control = MouseControl(self.device, self.left, self.mapping)
         self.gestures = GesturePreview()
 
-    def frame(self, pose, now, center=(0.5, 0.5), *, approaching_pinch=False, **gesture_options):
+    def frame(self, pose, now, center=(0.5, 0.5), **gesture_options):
         token = self.control.frame_token()
-        state = self.gestures.update(pose, center, now, **gesture_options)
-        self.control.apply(token, state, pose, center, now=now, approaching_pinch=approaching_pinch)
+        state = self.gestures.update(pose, center, now, armed=self.control.armed, **gesture_options)
+        self.control.apply(token, state, pose, center, now=now)
         return token, state
 
     def start_drag(self):
@@ -45,25 +45,23 @@ class MouseControlTests(unittest.TestCase):
         self.assertFalse(self.control.armed)
         self.device.release.assert_called_once_with(self.left)
 
-    def test_dropout_grace_preserves_drag_and_expires_after_200_ms(self):
+    def test_first_missing_frame_releases_drag_and_cancels_click(self):
         self.start_drag()
-        grace = TrackingGrace()
-        self.assertEqual(grace.update(True, 1.35), (False, False))
-        self.assertEqual(grace.update(False, 1.40), (True, False))
-        self.assertEqual(grace.update(False, 1.40 + 0.200), (True, False))
-        self.assertEqual(grace.update(True, 1.59), (False, False))
-        self.frame(Pose.PINCH, 1.59)
-        self.device.press.assert_called_once_with(self.left)
-        self.device.release.assert_not_called()
-
-        self.assertEqual(grace.update(False, 2), (True, False))
-        self.assertEqual(grace.update(False, 2.201), (False, True))
-        self.control.tracking_lost()
+        self.frame(Pose.NO_HAND, 1.4, None)
         self.device.release.assert_called_once_with(self.left)
-        self.assertEqual(grace.update(False, 2.25), (False, False))
+        self.assertFalse(self.gestures.dragging)
+        self.assertTrue(self.control.armed)
+        self.frame(Pose.PINCH, 1.5)
+        self.frame(Pose.PINCH, 1.9)
+        self.frame(Pose.OPEN, 2.0)
+        self.device.click.assert_not_called()
+        self.device.press.assert_called_once_with(self.left)
+        self.frame(Pose.PINCH, 2.1)
+        self.frame(Pose.OPEN, 2.2)
+        self.device.click.assert_called_once_with(self.left, 1)
 
     def test_quick_pinch_allows_micro_adjustments_and_ramps_after_click(self):
-        self.control.mapping = DesktopMapping(0, 0, 1001, 1001, padding=0)
+        self.control.mapping = DesktopMapping(0, 0, 1001, 1001, padding=0, edge_scale=1.0)
         self.control.toggle()
         self.frame(Pose.UNKNOWN, 0)
         self.frame(Pose.PINCH, 0.1, (0.6, 0.5))
@@ -76,23 +74,22 @@ class MouseControlTests(unittest.TestCase):
         self.device.click.assert_called_once_with(self.left, 1)
         self.device.press.assert_not_called()
         self.assertEqual(self.device.position, aim)
-        self.frame(Pose.UNKNOWN, 0.335, (0.9, 0.5), approaching_pinch=True)
-        self.assertEqual(self.device.position, (720, 500))
-        self.frame(Pose.UNKNOWN, 0.371, (0.9, 0.5), approaching_pinch=True)
+        self.frame(Pose.UNKNOWN, 0.335, (0.9, 0.5))
+        self.assertEqual(self.device.position, (686, 500))
+        self.frame(Pose.UNKNOWN, 0.386, (0.9, 0.5))
         self.assertEqual(self.device.position, (900, 500))
 
-    def test_high_frequency_cursor_updates_are_limited_and_deduplicated(self):
+    def test_cursor_processes_fast_frames_and_deduplicates_stationary_pixels(self):
         position = PropertyMock()
         type(self.device).position = position
         self.control.toggle()
-        self.frame(Pose.UNKNOWN, 0)
+        self.frame(Pose.OPEN, 0)
         for step in range(1, 9):
-            self.frame(Pose.UNKNOWN, step / 1000, (0.6, 0.5))
-        for step in range(10, 20):
-            self.frame(Pose.UNKNOWN, step / 1000, (0.5002, 0.5))
+            self.frame(Pose.OPEN, step / 1000, (0.5, 0.5))
         position.assert_called_once_with(self.mapping.position((0.5, 0.5)))
-        self.frame(Pose.UNKNOWN, 0.020, (0.501, 0.5))
-        self.assertEqual(position.call_count, 2)
+        self.frame(Pose.OPEN, 0.009, (0.185, 0.775))
+        self.frame(Pose.OPEN, 0.010, (0.845, 0.155))
+        self.assertEqual(position.call_args_list[-2:], [call((-1920, 1079)), call((1919, -100))])
 
     def test_disarm_rejects_in_flight_frame_and_pinch_release_after_rearming(self):
         stale_token, stale_state = self.start_drag()
@@ -136,7 +133,7 @@ class MouseControlTests(unittest.TestCase):
         self.frame(Pose.OPEN, 2.0)
         self.device.release.assert_called_once_with(self.left)
 
-    def test_drag_starts_at_anchor_then_blends_toward_hand(self):
+    def test_drag_starts_at_anchor_and_tracks_only_subsequent_palm_delta(self):
         self.control.toggle()
         self.frame(Pose.OPEN, 0)
         self.frame(Pose.PINCH, 1, (0.51, 0.5))
@@ -147,20 +144,24 @@ class MouseControlTests(unittest.TestCase):
         self.device.press.assert_called_once_with(self.left)
         self.assertEqual(self.device.position, anchor)
         self.frame(Pose.PINCH, 1.37, hand)
-        first_x = self.device.position[0]
-        target_x = self.mapping.position(hand)[0]
-        self.assertLess(anchor[0], first_x)
-        self.assertLess(first_x, anchor[0] + (target_x - anchor[0]) // 4)
-        self.frame(Pose.PINCH, 1.43, hand)
-        self.assertLess(first_x, self.device.position[0])
-        self.assertLess(self.device.position[0], target_x)
+        self.assertEqual(self.device.position, anchor)
+        self.frame(Pose.PINCH, 1.50, (0.61, 0.5))
+        self.assertGreater(self.device.position[0], anchor[0])
+        self.assertLess(self.device.position[0], self.mapping.position(hand)[0])
 
-    def test_fist_disarms_after_ten_seconds(self):
+    def test_fist_disarms_after_two_and_a_half_seconds(self):
         self.control.toggle()
         self.frame(Pose.FIST, 1)
-        self.frame(Pose.FIST, 10.99)
+        self.frame(Pose.FIST, 3.49)
         self.assertTrue(self.control.armed)
-        self.frame(Pose.FIST, 11)
+        self.frame(Pose.FIST, 3.5)
+        self.assertFalse(self.control.armed)
+
+    def test_emergency_stop_event_releases_a_held_button(self):
+        token, _ = self.start_drag()
+        stop = PreviewState("Emergency stop", 0, 0, mouse_event=MouseEvent.STOP)
+        self.control.apply(token, stop, Pose.FIST, (0.5, 0.5), now=6.35)
+        self.device.release.assert_called_once_with(self.left)
         self.assertFalse(self.control.armed)
 
     def test_scroll_uses_both_wheel_axes(self):
@@ -223,60 +224,31 @@ class MouseControlTests(unittest.TestCase):
 
         def sample(gap, now):
             points[4, 0] = gap
-            pose = tracker.update(points, dragging=self.gestures.dragging)
-            self.frame(pose, now, (0.5 + now / 10, 0.5),
-                       pinch_releasing=tracker.pinch_releasing)
+            pose = tracker.update(points)
+            self.frame(pose, now, (0.5 + now / 10, 0.5))
             return pose
 
-        self.assertIs(sample(0.43, 0.9), Pose.UNKNOWN)
-        self.assertIs(sample(0.42, 1.0), Pose.PINCH)
-        for gap, now in ((0.45, 1.35), (0.57, 1.4), (0.45, 1.5), (0.58, 1.6)):
-            self.assertIs(sample(gap, now), Pose.PINCH)
+        self.assertIs(sample(0.41, 0.9), Pose.UNKNOWN)
+        self.assertIs(sample(0.409, 1.0), Pose.PINCH)
+        self.assertIs(sample(0.47, 1.35), Pose.PINCH)
         self.device.press.assert_called_once_with(self.left)
         self.device.release.assert_not_called()
-        self.assertIs(sample(0.59, 1.65), Pose.PINCH)
-        self.assertIs(sample(0.59, 1.7), Pose.UNKNOWN)
+        self.assertIs(sample(0.471, 1.36), Pose.UNKNOWN)
         self.device.release.assert_called_once_with(self.left)
 
-    def test_approach_damps_motion_and_click_uses_two_frame_lookback(self):
-        self.control.mapping = DesktopMapping(0, 0, 1001, 1001, padding=0)
+    def test_left_click_uses_cursor_position_at_first_pinch_frame(self):
+        self.control.mapping = DesktopMapping(0, 0, 1001, 1001, padding=0, edge_scale=1.0)
         self.control.toggle()
-        tracker = LandmarkPoseTracker()
-        points = np.zeros((21, 3))
-        points[9, 1] = -1
-
-        def sample(gap, now, x):
-            points[4, 0] = gap
-            pose = tracker.update(points, dragging=self.gestures.dragging)
-            self.frame(pose, now, (x, 0.5), approaching_pinch=tracker.approaching_pinch)
-            return pose
-
-        sample(0.7, 0, 0.45)
-        sample(0.7, 0.033, 0.50)
-        sample(0.51, 0.066, 0.60)
-        self.assertEqual(self.device.position, (530, 500))
-        self.assertIs(sample(0.42, 0.099, 0.62), Pose.PINCH)
-        self.assertIs(sample(0.48, 0.41, 0.62), Pose.PINCH)
-        self.device.click.assert_not_called()
-        self.device.click.side_effect = lambda *_: self.assertEqual(self.device.position, (500, 500))
-        self.assertIs(sample(0.481, 0.44, 0.62), Pose.UNKNOWN)
+        self.frame(Pose.OPEN, 0, (0.45, 0.5))
+        self.frame(Pose.OPEN, 0.05, (0.55, 0.5))
+        anchor = self.device.position
+        self.frame(Pose.PINCH, 0.10, (0.65, 0.5))
+        self.assertEqual(self.device.position, anchor)
+        self.frame(Pose.OPEN, 0.449, (0.65, 0.5))
         self.device.click.assert_called_once_with(self.left, 1)
-        self.device.press.assert_not_called()
-
-    def test_click_refractory_rejects_bounce_and_allows_second_click(self):
-        self.control.toggle()
-        self.frame(Pose.UNKNOWN, 0)
-        self.frame(Pose.PINCH, 0.1)
-        self.frame(Pose.UNKNOWN, 0.2)
-        self.frame(Pose.PINCH, 0.259)
-        self.frame(Pose.UNKNOWN, 0.27)
-        self.device.click.assert_called_once_with(self.left, 1)
-        self.frame(Pose.PINCH, 0.271)
-        self.frame(Pose.UNKNOWN, 0.31)
-        self.assertEqual(self.device.click.call_args_list, [call(self.left, 1)] * 2)
 
     def test_nearby_second_click_within_350_ms_uses_same_target(self):
-        self.control.mapping = DesktopMapping(0, 0, 1001, 1001, padding=0)
+        self.control.mapping = DesktopMapping(0, 0, 1001, 1001, padding=0, edge_scale=1.0)
         self.control.toggle()
         targets = []
         self.device.click.side_effect = lambda *_: targets.append(self.device.position)
@@ -287,6 +259,19 @@ class MouseControlTests(unittest.TestCase):
         self.frame(Pose.PINCH, 0.45, (0.503, 0.5))
         self.frame(Pose.UNKNOWN, 0.54, (0.503, 0.5))
         self.assertEqual(targets, [(500, 500), (500, 500)])
+
+    def test_second_click_outside_double_click_radius_keeps_its_own_target(self):
+        self.control.mapping = DesktopMapping(0, 0, 1001, 1001, padding=0, edge_scale=1.0)
+        self.control.toggle()
+        targets = []
+        self.device.click.side_effect = lambda *_: targets.append(self.device.position)
+        self.frame(Pose.OPEN, 0)
+        self.frame(Pose.PINCH, 0.1)
+        self.frame(Pose.OPEN, 0.2)
+        self.frame(Pose.OPEN, 0.35, (0.52, 0.5))
+        self.frame(Pose.PINCH, 0.4, (0.52, 0.5))
+        self.frame(Pose.OPEN, 0.5, (0.52, 0.5))
+        self.assertEqual(targets, [(500, 500), (520, 500)])
 
 
 if __name__ == "__main__":

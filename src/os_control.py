@@ -1,9 +1,10 @@
 from dataclasses import dataclass
+from functools import cached_property
 from math import dist, expm1
 from threading import Lock
 from time import monotonic
 
-from .gestures import ClickLookback, MouseEvent, Pose
+from .gestures import CursorSmoother, MediaEvent, MouseEvent, Pose
 
 
 @dataclass(frozen=True)
@@ -12,7 +13,22 @@ class DesktopMapping:
     top: int
     width: int
     height: int
-    padding: float = 0.15
+    padding: float | None = None
+    edge_scale: float = 1.02
+
+    @cached_property
+    def camera_bounds(self):
+        if self.padding is not None:
+            return (self.padding, self.padding, 1 - self.padding, 1 - self.padding)
+        return (0.18, 0.15, 0.85, 0.78)
+
+    @cached_property
+    def reach_bounds(self):
+        left, top, right, bottom = self.camera_bounds
+        # Expand around the center so the cursor saturates just inside each drawn edge.
+        inset_x = (right - left) * (1 - 1 / self.edge_scale) / 2
+        inset_y = (bottom - top) * (1 - 1 / self.edge_scale) / 2
+        return (left + inset_x, top + inset_y, right - inset_x, bottom - inset_y)
 
     @classmethod
     def windows(cls):
@@ -29,10 +45,9 @@ class DesktopMapping:
         return cls(*(user32.GetSystemMetrics(index) for index in (76, 77, 78, 79)))
 
     def position(self, center):
-        x, y = (
-            max(0.0, min(1.0, (value - self.padding) / (1 - 2 * self.padding)))
-            for value in center
-        )
+        left, top, right, bottom = self.reach_bounds
+        x = max(0.0, min(1.0, (center[0] - left) / (right - left)))
+        y = max(0.0, min(1.0, (center[1] - top) / (bottom - top)))
         return (self.left + round(x * (self.width - 1)),
                 self.top + round(y * (self.height - 1)))
 
@@ -40,35 +55,41 @@ class DesktopMapping:
 class MouseControl:
     GLOBAL_STOP = "<ctrl>+<alt>+s"
     SCROLL_TICKS_PER_FRAME_WIDTH = 120
-    CLICK_REFRACTORY = 0.060
     DOUBLE_CLICK_SECONDS = 0.350
     DOUBLE_CLICK_RADIUS = 4
-    DRAG_BLEND_SECONDS = 0.100
+    PINCH_GAIN = 0.15
+    RECOVERY_SECONDS = 0.080
     DRAG_SMOOTH_SECONDS = 0.035
-    MOVE_INTERVAL = 1 / 120
     SCROLL_INTERVAL = 1 / 60
-    CURSOR_BLOCKING_POSES = (Pose.NO_HAND, Pose.FIST, Pose.PINCH, Pose.SCROLL)
+    PINCH_POSES = (Pose.PINCH, Pose.RIGHT_PINCH)
 
-    def __init__(self, mouse, left_button, mapping, *, live=False):
+    def __init__(self, mouse, left_button, mapping, *, live=False, keyboard=None, keys=None,
+                 right_button=None):
         self._mouse = mouse
         self._left_button = left_button
+        self._right_button = right_button
         self.mapping = mapping
         self._lock = Lock()
         self._armed = live
+        self._keyboard = keyboard
+        self._media_keys = {} if keys is None else {
+            event: getattr(keys, name, None)
+            for event, name in (
+                (MediaEvent.PLAY_PAUSE, "media_play_pause"),
+                (MediaEvent.MUTE, "media_volume_mute"),
+                (MediaEvent.VOLUME_UP, "media_volume_up"),
+                (MediaEvent.VOLUME_DOWN, "media_volume_down"),
+            )
+        }
+        self._fist_held = False
         self._generation = 0
         self._left_held = False
-        self._pinch_ready = False
-        self._drag_offset = None
-        self._last_click = None
-        self._click_recovery = None
-        self._click_ready_at = 0.0
-        self._click_anchor = None
-        self._pinch_hand = None
-        self._click_aim = None
-        self._lookback = ClickLookback()
+        self._pinch = None
+        self._last_click = self._recovery = None
+        self._cursor_smoother = CursorSmoother()
         self._scroll_accum_x = self._scroll_accum_y = 0.0
         self._last_position = None
-        self._next_move = self._next_scroll = 0.0
+        self._next_scroll = 0.0
 
     @property
     def armed(self):
@@ -83,21 +104,16 @@ class MouseControl:
         if self._left_held:
             self._mouse.release(self._left_button)
             self._left_held = False
-            self._drag_offset = None
 
     def _cancel_mouse_input(self):
         self._release_left()
-        self._pinch_ready = False
-        self._last_click = None
-        self._click_recovery = None
-        self._click_ready_at = 0.0
-        self._click_anchor = None
-        self._pinch_hand = None
-        self._click_aim = None
-        self._lookback.clear()
+        self._fist_held = False
+        self._pinch = None
+        self._last_click = self._recovery = None
+        self._cursor_smoother.reset()
         self._scroll_accum_x = self._scroll_accum_y = 0.0
         self._last_position = None
-        self._next_move = self._next_scroll = 0.0
+        self._next_scroll = 0.0
 
     def _disarm(self):
         self._armed = False
@@ -121,126 +137,139 @@ class MouseControl:
             self._generation += 1
             self._cancel_mouse_input()
 
-    def apply(self, token, state, landmark_pose, center, *, approaching_pinch=False, now=None):
+    def _trigger_media(self, event):
+        if (not self._armed or self._left_held or self._keyboard is None
+                or self._fist_held):
+            return False
+        key = self._media_keys.get(event)
+        if key is None:
+            return False
+        self._keyboard.press(key)
+        self._keyboard.release(key)
+        return True
+
+    def trigger_play_pause(self):
+        with self._lock:
+            return self._trigger_media(MediaEvent.PLAY_PAUSE)
+
+    def trigger_mute(self):
+        with self._lock:
+            return self._trigger_media(MediaEvent.MUTE)
+
+    def apply(self, token, state, pose, center, *, now=None):
         now = monotonic() if now is None else now
         with self._lock:
             if token != self._generation or not self._armed:
                 return
-            if state.mouse_event is MouseEvent.STOP:
+            event = state.mouse_event
+            if event is MouseEvent.STOP:
                 self._disarm()
                 return
-            if center is None or landmark_pose is Pose.NO_HAND:
+            if center is None or pose is Pose.NO_HAND:
                 self._cancel_mouse_input()
                 return
+            self._fist_held = pose is Pose.FIST
+            if state.media_event is not None and event is None:
+                self._trigger_media(state.media_event)
 
-            if state.pinch_started:
-                self._click_anchor = (
-                    self._lookback.anchor(now, self._mouse.position)
-                    if now >= self._click_ready_at else None
-                )
-                self._pinch_hand = self.mapping.position(center)
-                self._click_aim = self._click_anchor
-                self._click_recovery = None
-                self._pinch_ready = True
-            clicked = False
-            if state.mouse_event is MouseEvent.DROP:
+            if self._left_held and pose is not Pose.PINCH:
                 self._release_left()
-            if landmark_pose is not Pose.PINCH:
-                if state.mouse_event is MouseEvent.CLICK and self._click_anchor is not None:
-                    target = self._click_aim
-                    if self._last_click is not None:
-                        previous_time, previous_target = self._last_click
-                        if (now <= previous_time + self.DOUBLE_CLICK_SECONDS
-                                and dist(target, previous_target) <= self.DOUBLE_CLICK_RADIUS):
-                            target = previous_target
-                    self._restore_anchor(target)
-                    self._mouse.click(self._left_button, 1)
-                    self._last_click = (now, target)
-                    self._click_recovery = (now, target, self.mapping.position(center))
-                    self._click_ready_at = now + self.CLICK_REFRACTORY
-                    clicked = True
-                self._pinch_ready = False
-                self._click_anchor = None
-                self._pinch_hand = self._click_aim = None
-            if (state.mouse_event is MouseEvent.DRAG_START and self._pinch_ready
-                    and not self._left_held):
-                # Begin the drag where the pointer is after any pinch micro-adjustments.
-                anchor_x, anchor_y = self._mouse.position
-                self._last_position = (anchor_x, anchor_y)
-                hand_x, hand_y = self.mapping.position(center)
-                self._drag_offset = (anchor_x - hand_x, anchor_y - hand_y)
-                self._drag_position = (anchor_x, anchor_y)
-                self._drag_started = self._drag_updated = now
-                self._left_held = True
-                self._mouse.press(self._left_button)
+                self._pinch = None
+                self._recovery = (now, self._last_position, self.mapping.position(center))
+                return
 
-            released_pinch = state.mouse_event in (MouseEvent.CLICK, MouseEvent.DROP)
-            if self._left_held:
-                self._move_drag(center, now)
-            elif landmark_pose is Pose.PINCH and self._click_anchor is not None:
-                if now >= self._next_move:
-                    target = self._lookback.pinch_target(
-                        self._click_anchor, self._pinch_hand, self.mapping.position(center)
-                    )
-                    self._move_to(target, now)
-                    self._click_aim = self._last_position
-                self._lookback.clear()
-            elif not released_pinch and landmark_pose not in self.CURSOR_BLOCKING_POSES:
-                self._move(center, now, approaching_pinch)
-            else:
-                self._lookback.clear()
-            if landmark_pose is Pose.SCROLL and not self._left_held:
+            if pose is Pose.SCROLL:
                 self._scroll(state.scroll_delta, state.scroll_horizontal, now)
             else:
                 self._scroll_accum_x = self._scroll_accum_y = 0.0
-            return clicked
 
-    def _restore_anchor(self, anchor):
-        if self._mouse.position != anchor:
-            self._mouse.position = anchor
-        self._last_position = anchor
+            if pose in self.PINCH_POSES:
+                self._cursor_smoother.reset()
+                self._move_pinch(state, pose, self.mapping.position(center), now)
+                return
 
-    def _move(self, center, now, approaching_pinch):
-        mapped = self.mapping.position(center)
-        target = self._lookback.target(
-            mapped, self._last_position, approaching_pinch and self._click_recovery is None
-        )
-        if self._click_recovery is not None:
-            started, click, release_hand = self._click_recovery
-            if now >= started + self._lookback.RECOVERY_SECONDS:
-                self._click_recovery = None
+            pinch, self._pinch = self._pinch, None
+            if pinch is not None and event in (MouseEvent.CLICK, MouseEvent.RIGHT_CLICK):
+                return self._click(event, pinch[3], center, now)
+            if state.pause_cursor or pose in (Pose.SCROLL, Pose.FIST, Pose.MUTE):
+                self._cursor_smoother.reset()
+                return
+            self._move(center, now)
+
+    def _move_pinch(self, state, pose, mapped, now):
+        if state.pinch_started:
+            anchor = self._mouse.position
+            self._pinch = (pose, anchor, mapped, anchor)
+            self._recovery = None
+        if self._pinch is None or self._pinch[0] is not pose:
+            return
+        _, anchor, start, aim = self._pinch
+        if state.mouse_event is MouseEvent.DRAG_START:
+            self._drag_offset = tuple(point - hand for point, hand in zip(aim, mapped))
+            self._drag_position = aim
+            self._drag_updated = now
+            self._mouse.press(self._left_button)
+            self._left_held = True
+        elif self._left_held:
+            self._move_drag(mapped, now)
+        else:
+            aim = tuple(round(point + self.PINCH_GAIN * (hand - origin))
+                        for point, hand, origin in zip(anchor, mapped, start))
+            self._move_to(aim)
+            self._pinch = (pose, anchor, start, self._last_position)
+
+    def _click(self, event, target, center, now):
+        if event is MouseEvent.CLICK:
+            button = self._left_button
+            if self._last_click is not None:
+                previous_time, previous_target = self._last_click
+                if (now <= previous_time + self.DOUBLE_CLICK_SECONDS
+                        and dist(target, previous_target) <= self.DOUBLE_CLICK_RADIUS):
+                    target = previous_target
+            self._last_click = (now, target)
+        else:
+            button = self._right_button
+            if button is None:
+                return
+        if self._mouse.position != target:
+            self._mouse.position = target
+        self._last_position = target
+        self._mouse.click(button, 1)
+        self._recovery = (now, target, self.mapping.position(center))
+        return event
+
+    def _move(self, center, now):
+        smoothed = self._cursor_smoother.update(center, now, self.mapping.reach_bounds)
+        target = self.mapping.position(smoothed)
+        if self._recovery is not None:
+            started, anchor, release_hand = self._recovery
+            if now >= started + self.RECOVERY_SECONDS:
+                self._recovery = None
             else:
-                target = self._lookback.recovery_target(click, release_hand, mapped, now - started)
-        if now >= self._next_move:
-            self._move_to(target, now)
-        if self._last_position is not None:
-            self._lookback.positions.append((now, self._last_position))
+                progress = (now - started) / self.RECOVERY_SECONDS
+                blend = progress * progress * (3 - 2 * progress)
+                gain = 0.25 + 0.75 * blend
+                target = tuple(round(point + gain * (hand - start) + blend * (start - point))
+                               for point, hand, start in zip(anchor, target, release_hand))
+        self._move_to(target)
 
-    def _move_drag(self, center, now):
+    def _move_drag(self, mapped, now):
         elapsed = now - self._drag_updated
         if elapsed <= 0:
             return
-        progress = min(1.0, (now - self._drag_started) / self.DRAG_BLEND_SECONDS)
-        remaining = 1.0 - progress * progress * (3.0 - 2.0 * progress)
         alpha = -expm1(-elapsed / self.DRAG_SMOOTH_SECONDS)
         self._drag_position = tuple(
-            current + alpha * (hand + offset * remaining - current)
-            for hand, offset, current in zip(
-                self.mapping.position(center), self._drag_offset, self._drag_position
-            )
+            current + alpha * (hand + offset - current)
+            for hand, offset, current in zip(mapped, self._drag_offset, self._drag_position)
         )
         self._drag_updated = now
-        if now >= self._next_move:
-            self._move_to(tuple(round(value) for value in self._drag_position), now)
+        self._move_to(tuple(round(value) for value in self._drag_position))
 
-    def _move_to(self, position, now):
-        x, y = position
-        if self._last_position is not None:
-            previous_x, previous_y = self._last_position
-            if (x - previous_x) ** 2 + (y - previous_y) ** 2 < 4:
-                return
-        self._mouse.position = self._last_position = (x, y)
-        self._next_move = now + self.MOVE_INTERVAL
+    def _move_to(self, position):
+        x = min(self.mapping.left + self.mapping.width - 1, max(self.mapping.left, position[0]))
+        y = min(self.mapping.top + self.mapping.height - 1, max(self.mapping.top, position[1]))
+        if (x, y) != self._last_position:
+            self._mouse.position = self._last_position = (x, y)
 
     def _scroll(self, delta, horizontal, now):
         # Camera Y increases downward, while positive wheel Y scrolls up.

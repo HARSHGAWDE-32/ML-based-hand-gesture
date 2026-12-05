@@ -1,7 +1,6 @@
-from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from math import dist
+from math import copysign, dist, tau
 
 import numpy as np
 
@@ -15,38 +14,31 @@ class Pose(Enum):
     FIST = "Fist"
     MUTE = "Thumbs Down"
     SCROLL = "Two-Finger Scroll"
+    L_SHAPE = "L-Shape"
+    POINT = "One-Finger Point"
+    RIGHT_PINCH = "Thumb + Middle Pinch"
 
 
 class MouseEvent(Enum):
     CLICK = "Left Click"
+    RIGHT_CLICK = "Right Click!"
     DRAG_START = "Drag Start"
     DROP = "Drop (Drag End)"
     STOP = "Emergency stop"
 
 
-CONFIRMED_LABELS = {Pose.OPEN: "palm", Pose.FIST: "fist", Pose.HELP: "four"}
-MIN_POSE_CONFIDENCE = 0.65
-SUPPORTED_POSE_CONFIDENCE = 0.55
-PINCH_ON = 0.43
-PINCH_OFF = 0.58
-CLICK_RELEASE = 0.48
-PINCH_APPROACH = 0.52
+class MediaEvent(Enum):
+    PLAY_PAUSE = "Media: Play/Pause"
+    MUTE = "Audio: Mute Toggled"
+    VOLUME_UP = "Volume Up"
+    VOLUME_DOWN = "Volume Down"
 
 
-def combine_pose(landmark_pose, prediction):
-    if landmark_pose in (Pose.NO_HAND, Pose.PINCH, Pose.SCROLL):
-        return landmark_pose
-    if prediction is None:
-        return Pose.UNKNOWN
-    mute_confidence = (
-        SUPPORTED_POSE_CONFIDENCE if landmark_pose is Pose.MUTE else MIN_POSE_CONFIDENCE
-    )
-    if prediction.label == "dislike" and prediction.confidence >= mute_confidence:
-        return Pose.MUTE
-    if (prediction.confidence < MIN_POSE_CONFIDENCE
-            or prediction.label != CONFIRMED_LABELS.get(landmark_pose)):
-        return Pose.UNKNOWN
-    return landmark_pose
+COMMAND_LABELS = {Pose.OPEN: "Play/Pause", Pose.MUTE: "Mute", Pose.HELP: "Help"}
+
+
+PINCH_ON = 0.41
+PINCH_OFF = 0.47
 
 
 def palm_center(landmarks):
@@ -74,165 +66,138 @@ def thumb_is_outward(points, palm_length):
             and np.linalg.norm(tip - points[0]) > 0.85 * palm_length)
 
 
-def normalized_pinch_distance(points, image_points=None):
-    scale = np.linalg.norm(points[9] - points[0])
-    if scale < 1e-6:
-        return None
-    gap = np.linalg.norm(points[4] - points[8]) / scale
-    if image_points is not None:
-        image_scale = np.linalg.norm(image_points[9] - image_points[0])
-        if image_scale > 1e-6:
-            projected = np.linalg.norm(image_points[4] - image_points[8]) / image_scale
-            gap += 0.2 * np.clip(projected - gap, -0.15, 0.15)
-    return gap
-
-
-def classify(points, previous, pinch_distance, dragging):
+def classify(points, previous, image_points=None):
     palm_axis = points[9] - points[0]
-    scale = np.linalg.norm(palm_axis)
-    if scale < 1e-6:
-        return Pose.PINCH if previous is Pose.PINCH else Pose.UNKNOWN
+    palm_squared = palm_axis @ palm_axis
+    if palm_squared < 1e-12:
+        return Pose.NO_HAND
+    scale = palm_squared ** 0.5
 
-    def distance(first, second):
-        return np.linalg.norm(points[first] - points[second]) / scale
-
-    if previous is Pose.PINCH and pinch_distance <= (PINCH_OFF if dragging else CLICK_RELEASE):
-        return Pose.PINCH
-
-    extended = []
-    folded = []
-    for base in (5, 9, 13, 17):
-        proximal = joint_cosine(*points[[base, base + 1, base + 2]])
-        distal = joint_cosine(*points[[base + 1, base + 2, base + 3]])
-        reach = distance(0, base + 3) - distance(0, base + 1)
-        extended.append(proximal < -0.8 and distal < -0.7 and reach > 0.12)
-        folded.append(proximal > -0.55 and reach < 0.12)
-
-    if all(folded):
-        wrist_y, thumb_mcp_y, thumb_ip_y, thumb_tip_y = points[[0, 2, 3, 4], 1]
-        if (thumb_tip_y - max(wrist_y, thumb_mcp_y) > 0.24 * scale
-                and thumb_tip_y - thumb_ip_y > 0.12 * scale):
+    # Hand-relative offsets keep finger tests stable as the hand tilts.
+    offsets = (points[[8, 12, 16, 20]] - points[[6, 10, 14, 18]]) @ palm_axis / palm_squared
+    curled = max(offsets) < 0
+    view = points if image_points is None else image_points
+    if curled:
+        thumb_drop = view[4, 1] - max(view[0, 1], view[2, 1])
+        view_scale = dist(view[0], view[9])
+        if (view_scale > 0 and thumb_drop > 0.24 * view_scale
+                and view[4, 1] - view[3, 1] > 0.12 * view_scale):
             return Pose.MUTE
-        if distance(4, 9) < 0.80:
+        if dist(points[4], points[9]) < 0.80 * scale and not thumb_is_outward(points, scale):
             return Pose.FIST
-    # "Above" follows the wrist-to-middle-knuckle axis as the hand tilts.
-    tip_offsets = (points[[8, 12, 16, 20]] - points[[6, 10, 14, 18]]) @ palm_axis / scale**2
-    scroll_shape = min(tip_offsets[:2]) > 0.06 and max(tip_offsets[2:]) < 0
-    if previous is Pose.SCROLL and scroll_shape:
-        return Pose.SCROLL
-    if pinch_distance < PINCH_ON:
+
+    left = dist(points[4], points[8]) / scale
+    right = dist(points[4], points[12]) / scale
+    if previous is Pose.PINCH and left <= PINCH_OFF:
         return Pose.PINCH
-    if scroll_shape:
+    if previous is Pose.RIGHT_PINCH and right <= PINCH_OFF:
+        return Pose.RIGHT_PINCH
+
+    scroll = min(offsets[:2]) > 0.06 and max(offsets[2:]) < 0
+    if scroll and previous is Pose.SCROLL:
         return Pose.SCROLL
-    if all(extended):
-        return Pose.OPEN if thumb_is_outward(points, scale) else Pose.HELP
+    if right < PINCH_ON and right < left:
+        return Pose.RIGHT_PINCH
+    if left < PINCH_ON:
+        return Pose.PINCH
+    if scroll:
+        return Pose.SCROLL
+
+    index_up = offsets[0] > 0.10
+    others_curled = max(offsets[1:]) < 0
+    all_up = min(offsets) > 0.10
+    if not all_up and not (index_up and others_curled and left > PINCH_OFF):
+        return Pose.UNKNOWN
+
+    def straight(base):
+        mcp, pip, dip, tip = points[base:base + 4]
+        return (joint_cosine(mcp, pip, dip) < -0.8
+                and joint_cosine(pip, dip, tip) < -0.7
+                and dist(points[0], tip) - dist(points[0], pip) > 0.12 * scale)
+
+    if not straight(5):
+        return Pose.UNKNOWN
+    thumb_outward = thumb_is_outward(points, scale)
+    if others_curled:
+        return Pose.L_SHAPE if thumb_outward and view[8, 1] < view[6, 1] else Pose.POINT
+    if all(straight(base) for base in (9, 13, 17)):
+        if thumb_outward:
+            return Pose.OPEN
+        if min(dist(points[4], points[5]), dist(points[4], points[9])) < 0.65 * scale:
+            return Pose.HELP
     return Pose.UNKNOWN
 
 
 class LandmarkPoseTracker:
     def __init__(self):
         self.pose = Pose.NO_HAND
-        self.pinch_releasing = False
+        self.right_released = False
         self.scroll_frames = 0
-        self.approaching_pinch = False
 
-    def update(self, points, image_points=None, *, dragging=False):
-        if points is None:
-            self.pose = Pose.NO_HAND
-            self.pinch_releasing = False
-            self.scroll_frames = 0
-            self.approaching_pinch = False
-            return self.pose
-
-        gap = normalized_pinch_distance(points, image_points)
-        self.approaching_pinch = gap is not None and gap < PINCH_APPROACH
-        candidate = classify(points, self.pose, gap, dragging)
-        self.scroll_frames = self.scroll_frames + 1 if candidate is Pose.SCROLL else 0
-        if (dragging and self.pose is Pose.PINCH and candidate is not Pose.PINCH
-                and not self.pinch_releasing):
-            self.scroll_frames = 0
-            self.pinch_releasing = True
-            return self.pose
-        self.pinch_releasing = False
-        if candidate is Pose.SCROLL and self.scroll_frames < 3:
+    def update(self, points, image_points=None):
+        candidate = Pose.NO_HAND if points is None else classify(points, self.pose, image_points)
+        # A held right pinch can only exit here on release, a safety pose, or lost tracking.
+        self.right_released = (
+            self.pose is Pose.RIGHT_PINCH
+            and candidate not in (Pose.RIGHT_PINCH, Pose.PINCH, Pose.FIST, Pose.MUTE, Pose.NO_HAND)
+        )
+        if (self.pose in (Pose.PINCH, Pose.RIGHT_PINCH)
+                and candidate in (Pose.PINCH, Pose.RIGHT_PINCH) and candidate is not self.pose):
             candidate = Pose.UNKNOWN
-        self.pose = candidate
+        self.scroll_frames = self.scroll_frames + 1 if candidate is Pose.SCROLL else 0
+        self.pose = Pose.UNKNOWN if candidate is Pose.SCROLL and self.scroll_frames < 3 else candidate
         return self.pose
 
 
-class ClickLookback:
-    MAX_AGE = 0.120
-    APPROACH_GAIN = 0.30
-    PINCH_GAIN = 0.15
-    RECOVERY_SECONDS = 0.070
+class CursorSmoother:
+    """One Euro filter with per-axis edge snapping for the reachable desktop bounds."""
+
+    MIN_CUTOFF_HZ = 1.8
+    VELOCITY_CUTOFF_HZ = 2.0
+    SPEED_GAIN = 20.0
 
     def __init__(self):
-        self.positions = deque(maxlen=4)
-        self.previous_target = None
-        self.damped = None
+        self.reset()
 
-    def clear(self):
-        self.positions.clear()
-        self.previous_target = self.damped = None
+    def reset(self):
+        self.position = self.previous = self.time = None
+        self.velocity = (0.0, 0.0)
 
-    def target(self, mapped, cursor, approaching):
-        previous = self.previous_target
-        self.previous_target = mapped
-        if not approaching or previous is None or cursor is None:
-            self.damped = None
-            return mapped
-        base = cursor if self.damped is None else self.damped
-        self.damped = tuple(
-            old + self.APPROACH_GAIN * (new - prior)
-            for old, new, prior in zip(base, mapped, previous)
-        )
-        return tuple(round(value) for value in self.damped)
+    @staticmethod
+    def alpha(cutoff, dt):
+        weight = tau * cutoff * dt
+        return weight / (1 + weight)
 
-    def anchor(self, now, fallback):
-        if len(self.positions) >= 2:
-            time, position = self.positions[-2]
-            if now <= time + self.MAX_AGE:
-                return position
-        return fallback
-
-    @classmethod
-    def pinch_target(cls, anchor, start_hand, hand):
-        return tuple(round(point + cls.PINCH_GAIN * (current - start))
-                     for point, start, current in zip(anchor, start_hand, hand))
-
-    @classmethod
-    def recovery_target(cls, click, release_hand, hand, elapsed):
-        progress = max(0.0, min(1.0, elapsed / cls.RECOVERY_SECONDS))
-        blend = progress * progress * (3.0 - 2.0 * progress)
-        gain = 0.25 + 0.75 * blend
-        # Fade the click-to-hand offset while restoring full motion sensitivity.
-        return tuple(round(origin + gain * (current - start) + blend * (start - origin))
-                     for origin, start, current in zip(click, release_hand, hand))
-
-
-class TrackingGrace:
-    SECONDS = 0.200
-
-    def __init__(self):
-        self.tracked = False
-        self.missing_since = None
-
-    def update(self, detected, now):
-        """Return whether to buffer this frame and whether the gap just expired."""
-        if self.tracked and not detected and self.missing_since is None:
-            self.missing_since = now
-        expired = (self.missing_since is not None
-                   and now > self.missing_since + self.SECONDS)
-        if detected or expired:
-            self.missing_since = None
-            self.tracked = detected
-        return self.missing_since is not None, expired
+    def update(self, center, now, bounds):
+        left, top, right, bottom = bounds
+        edges = ((left, right), (top, bottom))
+        point = tuple(max(low, min(high, value)) for value, (low, high) in zip(center, edges))
+        if self.previous is None:
+            self.position = point
+        elif now <= self.time:
+            return self.position
+        else:
+            dt = now - self.time
+            velocity_gain = self.alpha(self.VELOCITY_CUTOFF_HZ, dt)
+            self.velocity = tuple(
+                velocity + velocity_gain * ((target - prior) / dt - velocity)
+                for velocity, target, prior in zip(self.velocity, point, self.previous)
+            )
+            self.position = tuple(
+                target if target in limits or prior in limits else
+                smoothed + self.alpha(self.MIN_CUTOFF_HZ + self.SPEED_GAIN * abs(velocity), dt)
+                * (target - smoothed)
+                for target, prior, limits, smoothed, velocity in
+                zip(point, self.previous, edges, self.position, self.velocity)
+            )
+        self.previous, self.time = point, now
+        return self.position
 
 
 @dataclass(frozen=True)
 class PreviewState:
     action: str
-    play_remaining: float
+    command_remaining: float
     stop_remaining: float
     mode: str = "Idle"
     scroll_delta: float = 0.0
@@ -241,110 +206,233 @@ class PreviewState:
     mouse_event: MouseEvent | None = None
     scroll_horizontal: bool = False
     pinch_started: bool = False
+    media_event: MediaEvent | None = None
+    command_label: str = ""
+    pause_cursor: bool = False
 
 
 class GesturePreview:
-    PLAY_SECONDS = 2.0
-    STOP_SECONDS = 10.0
-    STILL_RADIUS = 0.027  # Fraction of frame width.
+    COMMAND_HOLDS = {Pose.OPEN: 2.0, Pose.HELP: 0.45, Pose.MUTE: 0.50}
+    COMMAND_COOLDOWNS = {Pose.HELP: 1.20, Pose.MUTE: 1.20}
+    PLAY_HUD_DELAY = 0.35
+    L_SHAPE_HOLD = 0.10
+    STOP_SECONDS = 2.5
+    FIST_GRACE = 0.150
+    FIST_GRACE_FRAMES = 3
+    STEADY_SPEED = 0.40  # Frame widths per second.
+    STILL_RADIUS = 0.027
+    PLAY_RADIUS = 0.025
+    RIGHT_CLICK_SECONDS = 0.40
+    RIGHT_CLICK_COOLDOWN = 0.350
+    MUTE_GRACE = 0.150
+    VOLUME_STEP = 0.020
+    VOLUME_INTERVAL = 0.080
     FEEDBACK_SECONDS = 0.8
     DRAG_HOLD_SECONDS = 0.35
     SCROLL_DEADZONE = 0.004
     SCROLL_EMA_ALPHA = 0.45
-    HELP_HOLD_SECONDS = 0.65
-    HELP_COOLDOWN = 1.2
-    SWIPE_WINDOW = 0.50
-    SWIPE_DISTANCE = 0.105
-    SWIPE_AXIS_RATIO = 2.0
-    SWIPE_DROPOUT_SECONDS = 0.15
-    SWIPE_COOLDOWN = 0.9
-    SWIPE_FEEDBACK_SECONDS = 0.6
-    SWIPE_BLOCKING_POSES = (Pose.PINCH, Pose.SCROLL, Pose.FIST)
+    AXIS_RATIO = 1.4
 
     def __init__(self):
         self.pose = Pose.NO_HAND
-        self.pose_started = 0.0
-        self.palm_anchor = None
-        self.hold_triggered = False
+        self.left_hold = None
+        self.wait_for_release = False
         self.feedback = ""
         self.feedback_until = 0.0
-        self.mute_latched = False
-        self.help_latched = False
         self.help_visible = False
-        self.help_hold = None
-        self.help_ready_at = 0.0
+        self.command_hold = None
+        self.mute_gap = None
+        self.command_latched = set()
+        self.command_ready_at = {}
+        self.play_hold = None
+        self.play_latched = False
+        self.palm_sample = None
+        self.fist_hold = None
+        self.fist_gap = None
+        self.fist_missed_frames = 0
+        self.right_hold = None
+        self.right_ready_at = 0.0
+        self.motion_started = self.volume_point = None
+        self.volume_accum = 0.0
+        self.volume_ready_at = 0.0
         self.dragging = False
         self.scroll_anchor = None
         self.scroll_time = None
         self.scroll_direction = ""
         self.scroll_smoothed = None
-        self.swipe_samples = deque()
-        self.swipe_tracking_gap = False
-        self.swipe_ready_at = 0.0
-        self.swipe_feedback = ""
-        self.swipe_feedback_until = 0.0
 
     def toggle_help(self, now):
         self.help_visible = not self.help_visible
-        self.help_hold = None
-        self.help_ready_at = now + self.HELP_COOLDOWN
+        self.command_ready_at[Pose.HELP] = now + self.COMMAND_COOLDOWNS[Pose.HELP]
+        if self.pose is Pose.HELP:
+            self.command_latched.add(Pose.HELP)
+        self.feedback = "Help Overlay: ON" if self.help_visible else "Help Overlay: OFF"
+        self.feedback_until = now + self.FEEDBACK_SECONDS
+        return self.feedback
 
-    def update_help(self, pose, raw_pose, center, now):
-        if raw_pose is not Pose.HELP:
-            self.help_latched = False
-        if pose is not Pose.HELP or self.help_latched:
-            self.help_hold = None
-            return ""
-        if self.help_hold is None or dist(center, self.help_hold[1]) > self.STILL_RADIUS:
-            self.help_hold = (now, center)
-        if now >= self.help_ready_at and now >= self.help_hold[0] + self.HELP_HOLD_SECONDS:
-            self.toggle_help(now)
-            self.help_latched = True
-            return "Open Help" if self.help_visible else "Close Help"
-        return ""
+    def reset_input(self):
+        self.command_hold = self.mute_gap = self.palm_sample = None
+        self.play_hold = self.left_hold = self.right_hold = None
+        self.play_latched = self.dragging = False
+        self.reset_motion()
+        self.update_fist(Pose.NO_HAND, None, False)
 
-    def detect_swipe(self, center, now):
-        if now < self.swipe_ready_at:
-            return ""
-        while self.swipe_samples and now - self.swipe_samples[0][0] > self.SWIPE_WINDOW:
-            self.swipe_samples.popleft()
-        for _, (x, y) in self.swipe_samples:
-            dx, dy = center[0] - x, center[1] - y
-            if abs(dx) >= self.SWIPE_DISTANCE and abs(dx) >= self.SWIPE_AXIS_RATIO * abs(dy):
-                self.swipe_samples.clear()
-                self.swipe_ready_at = now + self.SWIPE_COOLDOWN
-                return "Swipe Right" if dx > 0 else "Swipe Left"
-        self.swipe_samples.append((now, center))
-        return ""
+    def update_fist(self, pose, now, armed):
+        if armed and pose is Pose.FIST:
+            if self.fist_hold is None or (self.fist_gap is not None
+                                          and now > self.fist_gap + self.FIST_GRACE):
+                self.fist_hold = now
+            self.fist_gap = None
+            self.fist_missed_frames = 0
+            return max(0.0, self.fist_hold + self.STOP_SECONDS - now)
+        if armed and pose in (Pose.UNKNOWN, Pose.NO_HAND) and self.fist_hold is not None:
+            if self.fist_gap is None:
+                self.fist_gap = now
+            self.fist_missed_frames += 1
+            if (self.fist_missed_frames <= self.FIST_GRACE_FRAMES
+                    and now <= self.fist_gap + self.FIST_GRACE):
+                return max(0.0, self.fist_hold + self.STOP_SECONDS - now)
+        self.fist_hold = self.fist_gap = None
+        self.fist_missed_frames = 0
+        return self.STOP_SECONDS
+
+    def palm_steady(self, center, now):
+        previous = self.palm_sample
+        self.palm_sample = None if center is None else (now, tuple(center))
+        if center is None:
+            return False
+        if previous is None:
+            return True
+        elapsed = now - previous[0]
+        return dist(center, previous[1]) <= self.STEADY_SPEED * max(0, elapsed)
+
+    def update_command_hold(self, pose, center, now, armed):
+        if pose in (Pose.OPEN, Pose.POINT):
+            self.command_latched.clear()
+        elif pose is Pose.UNKNOWN:
+            self.command_latched.discard(Pose.HELP)
+
+        if (armed and self.command_hold is not None and self.command_hold[0] is Pose.MUTE
+                and pose in (Pose.UNKNOWN, Pose.NO_HAND) and self.mute_gap is None):
+            self.mute_gap = now
+            remaining = max(0.0, self.command_hold[1] + self.COMMAND_HOLDS[Pose.MUTE] - now)
+            return COMMAND_LABELS[Pose.MUTE], remaining, True, False
+
+        steady = self.palm_steady(center, now) if pose in (Pose.MUTE, Pose.HELP) else True
+        if pose not in (Pose.MUTE, Pose.HELP):
+            self.palm_sample = None
+        if (pose not in (Pose.MUTE, Pose.HELP) or center is None or self.dragging
+                or (pose is Pose.MUTE and not armed)):
+            self.command_hold = self.mute_gap = None
+            return "", 0.0, False, False
+
+        expired = self.mute_gap is not None and now > self.mute_gap + self.MUTE_GRACE
+        self.mute_gap = None
+        if (not steady or expired or self.command_hold is None or pose is not self.command_hold[0]
+                or dist(center, self.command_hold[2]) > self.STILL_RADIUS):
+            self.command_hold = (pose, now, center)
+        _, started, _ = self.command_hold
+        remaining = max(0.0, started + self.COMMAND_HOLDS[pose] - now)
+        pause = pose is Pose.MUTE or now >= started + 0.15
+        triggered = remaining == 0 and pose not in self.command_latched and now >= self.command_ready_at.get(pose, 0)
+        if triggered:
+            self.command_latched.add(pose)
+            self.command_ready_at[pose] = now + self.COMMAND_COOLDOWNS[pose]
+        return COMMAND_LABELS[pose], remaining, pause, triggered
+
+    def update_play_hold(self, pose, center, now, armed):
+        if not armed or self.dragging or pose is not Pose.OPEN or center is None:
+            self.play_hold = None
+            self.play_latched = False
+            return "", 0.0, None
+        if self.play_hold is None or dist(center, self.play_hold[1]) > self.PLAY_RADIUS:
+            self.play_hold = (now, tuple(center))
+            self.play_latched = False
+        started = self.play_hold[0]
+        if self.play_latched or now < started + self.PLAY_HUD_DELAY:
+            return "", 0.0, None
+        remaining = max(0.0, started + self.COMMAND_HOLDS[Pose.OPEN] - now)
+        if remaining == 0:
+            self.play_latched = True
+            return "", 0.0, MediaEvent.PLAY_PAUSE
+        return COMMAND_LABELS[Pose.OPEN], remaining, None
+
+    def update_right_click(self, pose, now, armed, started, released):
+        if pose is Pose.RIGHT_PINCH:
+            if armed and not self.dragging and started:
+                if now >= self.right_ready_at:
+                    self.right_hold = now
+            return None
+        hold, self.right_hold = self.right_hold, None
+        if (hold is not None and armed and released and not self.dragging
+                and pose not in (Pose.NO_HAND, Pose.PINCH, Pose.FIST)
+                and now < hold + self.RIGHT_CLICK_SECONDS):
+            self.right_ready_at = now + self.RIGHT_CLICK_COOLDOWN
+            return MouseEvent.RIGHT_CLICK
+        return None
+
+    def reset_motion(self):
+        self.motion_started = self.volume_point = None
+        self.volume_accum = 0.0
+
+    def update_volume(self, center, now):
+        previous, self.volume_point = self.volume_point, center
+        if previous is None:
+            return None
+        dx, dy = (center[0] - previous[0], center[1] - previous[1])
+        if abs(dy) <= abs(dx) * self.AXIS_RATIO:
+            return None
+        limit = 2 * self.VOLUME_STEP
+        self.volume_accum = max(-limit, min(limit, self.volume_accum + dy))
+        if abs(self.volume_accum) < self.VOLUME_STEP or now < self.volume_ready_at:
+            return None
+        self.volume_ready_at = now + self.VOLUME_INTERVAL
+        direction = MediaEvent.VOLUME_UP if self.volume_accum < 0 else MediaEvent.VOLUME_DOWN
+        self.volume_accum -= copysign(self.VOLUME_STEP, self.volume_accum)
+        return direction
 
     def update(self, pose: Pose, center: tuple[float, float] | None, now: float,
-               *, mute_released=False, landmark_pose=None, pinch_releasing=False,
-               scroll_center=None):
-        play_remaining = self.PLAY_SECONDS
-        stop_remaining = self.STOP_SECONDS
+               *, armed=False, scroll_center=None, fingertip=None, right_released=True):
         action = "None"
         mode = "Idle"
         scroll_delta = scroll_speed = 0.0
-        mouse_event = None
         scroll_horizontal = False
-        pinch_started = pose is Pose.PINCH and self.pose is not Pose.PINCH
-        raw_pose = pose if landmark_pose is None else landmark_pose
-        event = self.update_help(pose, raw_pose, center, now)
-        if mute_released or pose is Pose.NO_HAND:
-            self.mute_latched = False
-        if pose is Pose.MUTE and not self.mute_latched:
-            event = "Mute / Unmute"
-            self.mute_latched = True
+        if not armed:
+            self.left_hold = None
+            self.dragging = False
+        pinch_poses = (Pose.PINCH, Pose.RIGHT_PINCH)
+        if pose is Pose.NO_HAND and self.pose in pinch_poses:
+            self.wait_for_release = True
+        elif pose is not Pose.NO_HAND and pose not in pinch_poses:
+            self.wait_for_release = False
+        pinch_started = (armed and not self.wait_for_release
+                         and pose in pinch_poses and pose is not self.pose)
+        mouse_event = self.update_right_click(pose, now, armed, pinch_started, right_released)
+        command_label, command_remaining, pause_cursor, triggered = self.update_command_hold(
+            pose, center, now, armed
+        )
+        play_label, play_remaining, media_event = self.update_play_hold(pose, center, now, armed)
+        if play_label:
+            command_label, command_remaining = play_label, play_remaining
+        event = mouse_event.value if mouse_event else ""
+        if triggered:
+            if pose is Pose.HELP:
+                event = self.toggle_help(now)
+            else:
+                media_event = MediaEvent.MUTE
+        if media_event:
+            event = media_event.value
 
-        if pose is not self.pose:
+        pose_changed = pose is not self.pose
+        if pose_changed:
             if self.pose is Pose.PINCH:
                 if self.dragging and pose is Pose.NO_HAND:
                     event = "Drag Cancelled (Tracking Lost)"
                 elif pose is not Pose.NO_HAND:
-                    held = now >= self.pose_started + self.DRAG_HOLD_SECONDS
                     if self.dragging:
                         mouse_event = MouseEvent.DROP
-                    elif not held:
+                    elif (self.left_hold is not None and now < self.left_hold + self.DRAG_HOLD_SECONDS
+                          and pose not in (Pose.FIST, Pose.MUTE)):
                         mouse_event = MouseEvent.CLICK
                     if mouse_event is not None:
                         event = mouse_event.value
@@ -355,31 +443,14 @@ class GesturePreview:
             self.scroll_time = now if pose is Pose.SCROLL else None
             self.scroll_direction = ""
             self.scroll_smoothed = None
-            self.pose_started = now
-            self.palm_anchor = center
-            self.hold_triggered = False
+            self.left_hold = now if pinch_started and pose is Pose.PINCH else None
             self.pose = pose
 
         if pose is Pose.OPEN:
             action = "Move cursor"
-            if dist(center, self.palm_anchor) > self.STILL_RADIUS:
-                self.palm_anchor = center
-                self.pose_started = now
-                self.hold_triggered = False
-                self.feedback_until = now
-            play_remaining = max(0.0, self.PLAY_SECONDS - (now - self.pose_started))
-            if play_remaining == 0 and not self.hold_triggered:
-                event = "Play/Pause"
-                self.hold_triggered = True
-        elif pose is Pose.FIST:
-            stop_remaining = max(0.0, self.STOP_SECONDS - (now - self.pose_started))
-            if stop_remaining == 0 and not self.hold_triggered:
-                mouse_event = MouseEvent.STOP
-                event = mouse_event.value
-                self.hold_triggered = True
         elif pose is Pose.PINCH:
-            if (not pinch_releasing and not self.dragging
-                    and now >= self.pose_started + self.DRAG_HOLD_SECONDS):
+            if (self.left_hold is not None and not self.dragging
+                    and now >= self.left_hold + self.DRAG_HOLD_SECONDS):
                 self.dragging = True
                 mouse_event = MouseEvent.DRAG_START
                 event = mouse_event.value
@@ -399,7 +470,7 @@ class GesturePreview:
                     direction = "Down" if dy > 0 else "Up"
                 else:
                     direction = "Right" if dx > 0 else "Left"
-                scroll_delta = amount - np.copysign(self.SCROLL_DEADZONE, amount)
+                scroll_delta = amount - copysign(self.SCROLL_DEADZONE, amount)
                 axis = 1 if vertical else 0
                 self.scroll_anchor[axis] += scroll_delta
                 self.scroll_anchor[1 - axis] = self.scroll_smoothed[1 - axis]
@@ -410,32 +481,33 @@ class GesturePreview:
             self.scroll_time = now
             mode = f"Scrolling: {self.scroll_direction}" if scroll_delta else "Scroll ready"
 
-        if center is None:
-            self.swipe_tracking_gap = True
-        if (self.swipe_tracking_gap and self.swipe_samples
-                and now - self.swipe_samples[-1][0] > self.SWIPE_DROPOUT_SECONDS):
-            self.swipe_samples.clear()
-        if self.dragging or pose in self.SWIPE_BLOCKING_POSES or raw_pose in self.SWIPE_BLOCKING_POSES:
-            self.swipe_samples.clear()
-        elif center is not None:
-            swipe = self.detect_swipe(center, now)
-            if swipe:
-                self.swipe_feedback = swipe
-                self.swipe_feedback_until = now + self.SWIPE_FEEDBACK_SECONDS
-        if center is not None:
-            self.swipe_tracking_gap = False
+        stop_remaining = self.update_fist(pose, now, armed)
+        if pose is Pose.FIST and stop_remaining == 0:
+            mouse_event = MouseEvent.STOP
+            media_event = None
+            event = mouse_event.value
+        if pose is Pose.L_SHAPE and armed and center is not None and not self.dragging:
+            if pose_changed or self.motion_started is None:
+                self.reset_motion()
+                self.motion_started = now
+            pause_cursor = now >= self.motion_started + self.L_SHAPE_HOLD
+            mode = "L-Shape ready" if pause_cursor else "L-Shape hold"
+            if pause_cursor:
+                volume = self.update_volume(center if fingertip is None else fingertip, now)
+                if volume is not None and mouse_event is None:
+                    media_event = volume
+                    event = volume.value
+        else:
+            self.reset_motion()
 
-        if pose is Pose.NO_HAND:
+        if pose is Pose.NO_HAND and not self.feedback.startswith("Help Overlay:"):
             self.feedback_until = now
         if event:
             self.feedback = event
             self.feedback_until = now + self.FEEDBACK_SECONDS
         if now < self.feedback_until:
             action = self.feedback
-        if now < self.swipe_feedback_until:
-            action = self.swipe_feedback
-            if mode == "Idle":
-                mode = action
-        return PreviewState(action, play_remaining, stop_remaining, mode,
+        return PreviewState(action, command_remaining, stop_remaining, mode,
                             scroll_delta, scroll_speed, self.help_visible,
-                            mouse_event, scroll_horizontal, pinch_started)
+                            mouse_event, scroll_horizontal, pinch_started,
+                            media_event, command_label, pause_cursor)
